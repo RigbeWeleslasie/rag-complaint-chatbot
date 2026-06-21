@@ -1,0 +1,7 @@
+# Large data files - never push these
+data/raw/complaints.csv
+data/complaint_embeddings.parquet
+*.parquet
+*.csv
+!data/raw/.gitkeep
+!data/processed/.gitkeep

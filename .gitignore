@@ -5,3 +5,15 @@ data/complaint_embeddings.parquet
 *.csv
 !data/raw/.gitkeep
 !data/processed/.gitkeep
+
+# Persisted vector store - regenerate locally with `python -m src.embedding_pipeline`
+# (chroma.sqlite3 alone is >100MB, over GitHub's single-file push limit)
+vector_store/chroma/
+!vector_store/.gitkeep
+
+# Python environment / caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/

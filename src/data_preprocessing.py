@@ -1,14 +1,23 @@
 import re
+import json
 import logging
 import pandas as pd
 import numpy as np
 from pathlib import Path
+from collections import Counter
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
 RAW_DATA_PATH = Path("data/raw/complaints.csv")
 PROCESSED_DATA_PATH = Path("data/processed/filtered_complaints.csv")
+EDA_STATS_PATH = Path("data/processed/eda_stats.json")
+
+RAW_COLUMNS = [
+    "Date received", "Product", "Sub-product", "Issue", "Sub-issue",
+    "Consumer complaint narrative", "Company", "State", "Complaint ID",
+]
+READ_CHUNKSIZE = 200_000
 
 PRODUCT_MAPPING = {
     "Credit card": "Credit Card",
@@ -43,6 +52,11 @@ def load_raw_data(path=RAW_DATA_PATH):
     df = pd.read_csv(path, low_memory=False)
     logger.info(f"Loaded {len(df):,} records")
     return df
+
+def iter_raw_chunks(path=RAW_DATA_PATH, chunksize=READ_CHUNKSIZE):
+    return pd.read_csv(
+        path, usecols=RAW_COLUMNS, dtype=str, chunksize=chunksize,
+    )
 
 def normalize_column_names(df):
     df.columns = (
@@ -104,19 +118,75 @@ def select_columns(df):
     available = [c for c in keep if c in df.columns]
     return df[available].copy()
 
-def run_preprocessing(raw_path=RAW_DATA_PATH, output_path=PROCESSED_DATA_PATH):
-    df = load_raw_data(raw_path)
-    df = normalize_column_names(df)
-    df = map_products(df)
-    df = filter_target_products(df)
-    df = filter_narratives(df)
-    df = clean_narratives(df)
-    df = add_word_count(df)
-    df = select_columns(df)
+def run_preprocessing(raw_path=RAW_DATA_PATH, output_path=PROCESSED_DATA_PATH,
+                       stats_path=EDA_STATS_PATH, chunksize=READ_CHUNKSIZE):
+    """Streams the raw CFPB CSV in chunks so the ~6GB file never has to fit
+    in memory at once, filtering/cleaning each chunk before writing it out
+    incrementally. Also accumulates raw-data EDA stats (product counts,
+    narrative presence, word-count histogram) in the same pass so the EDA
+    notebook doesn't need to re-read the full file."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(output_path, index=False)
-    logger.info(f"Saved {len(df):,} records to {output_path}")
-    return df
+    stats_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.unlink(missing_ok=True)
+
+    product_counts = Counter()
+    narrative_present = 0
+    narrative_missing = 0
+    word_counts = []
+    total_raw = 0
+    total_kept = 0
+    header_written = False
+
+    for chunk in iter_raw_chunks(raw_path, chunksize=chunksize):
+        total_raw += len(chunk)
+        chunk = normalize_column_names(chunk)
+
+        product_counts.update(chunk["product"].dropna().tolist())
+        has_narrative = chunk["consumer_complaint_narrative"].notna() & \
+            (chunk["consumer_complaint_narrative"].str.strip().str.len() > 0)
+        narrative_present += int(has_narrative.sum())
+        narrative_missing += int((~has_narrative).sum())
+
+        chunk = map_products(chunk)
+        chunk = filter_target_products(chunk)
+        chunk = filter_narratives(chunk)
+        if chunk.empty:
+            continue
+        chunk = clean_narratives(chunk)
+        if chunk.empty:
+            continue
+        chunk = add_word_count(chunk)
+        word_counts.extend(chunk["word_count"].tolist())
+        chunk = select_columns(chunk)
+
+        chunk.to_csv(output_path, mode="a", index=False, header=not header_written)
+        header_written = True
+        total_kept += len(chunk)
+
+    logger.info(f"Raw records scanned: {total_raw:,}")
+    logger.info(f"Filtered+cleaned records kept: {total_kept:,}")
+    logger.info(f"Saved to {output_path}")
+
+    word_counts_arr = np.array(word_counts) if word_counts else np.array([0])
+    stats = {
+        "total_raw_records": total_raw,
+        "product_distribution": dict(product_counts.most_common()),
+        "narrative_present": narrative_present,
+        "narrative_missing": narrative_missing,
+        "kept_after_filtering": total_kept,
+        "word_count_stats": {
+            "min": int(word_counts_arr.min()),
+            "max": int(word_counts_arr.max()),
+            "mean": float(word_counts_arr.mean()),
+            "median": float(np.median(word_counts_arr)),
+            "p95": float(np.percentile(word_counts_arr, 95)),
+        },
+        "word_count_sample": word_counts[:50_000],
+    }
+    with open(stats_path, "w") as f:
+        json.dump(stats, f, indent=2)
+    logger.info(f"Saved EDA stats to {stats_path}")
+    return total_kept
 
 if __name__ == "__main__":
     run_preprocessing()

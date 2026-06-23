@@ -52,13 +52,16 @@ Question: {question}
 Please provide a clear, evidence-based answer grounded in the complaint excerpts above.
 Answer:"""
 
-def build_prompt(question, chunks):
+def build_prompt(question, chunks, max_excerpt_chars=None):
     context_parts = []
     for i, chunk in enumerate(chunks, 1):
+        text = chunk.text
+        if max_excerpt_chars:
+            text = text[:max_excerpt_chars]
         context_parts.append(
             f"[{i}] Product: {chunk.product_category} | Issue: {chunk.issue} | "
             f"Company: {chunk.company} | Date: {chunk.date_received}\n"
-            f"Complaint excerpt: {chunk.text}"
+            f"Complaint excerpt: {text}"
         )
     context = "\n\n".join(context_parts)
     return USER_PROMPT_TEMPLATE.format(context=context, question=question)
@@ -141,15 +144,25 @@ class FAISSRetriever:
         return results
 
 class LLMGenerator:
-    def __init__(self, backend="anthropic", model_name="claude-sonnet-4-6"):
+    def __init__(self, backend="huggingface", model_name="google/flan-t5-base"):
         self.backend = backend
         self.model_name = model_name
         if backend == "anthropic":
             import anthropic
             self.client = anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
         elif backend == "huggingface":
-            from transformers import pipeline
-            self._pipeline = pipeline("text-generation", model=model_name, max_new_tokens=512)
+            # transformers>=5 dropped the "text2text-generation" pipeline task
+            # (it only wraps CausalLM architectures now), so encoder-decoder
+            # models like flan-t5 are driven directly via AutoModelForSeq2SeqLM.
+            from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+            self._tokenizer_kwargs = {"truncation": True, "max_length": 512}
+            self.tokenizer = AutoTokenizer.from_pretrained(model_name)
+            self.model = AutoModelForSeq2SeqLM.from_pretrained(model_name)
+            # flan-t5's 512-token window truncates from the right by default,
+            # which would cut off the trailing "Question: ... Answer:" once
+            # 5 context chunks push the prompt past the limit. Truncate the
+            # (less important) leading context instead.
+            self.tokenizer.truncation_side = "left"
         else:
             raise ValueError(f"Unknown backend: {backend}")
 
@@ -164,16 +177,32 @@ class LLMGenerator:
             return response.content[0].text
         elif self.backend == "huggingface":
             full_prompt = f"{system}\n\n{prompt}"
-            output = self._pipeline(full_prompt)
-            generated = output[0]["generated_text"]
-            if generated.startswith(full_prompt):
-                generated = generated[len(full_prompt):].strip()
-            return generated
+            inputs = self.tokenizer(full_prompt, return_tensors="pt", **self._tokenizer_kwargs)
+            output_ids = self.model.generate(**inputs, max_new_tokens=300)
+            return self.tokenizer.decode(output_ids[0], skip_special_tokens=True).strip()
+
+    def stream_generate(self, prompt, system=SYSTEM_PROMPT):
+        if self.backend != "huggingface":
+            yield self.generate(prompt, system)
+            return
+        import threading
+        from transformers import TextIteratorStreamer
+        full_prompt = f"{system}\n\n{prompt}"
+        inputs = self.tokenizer(full_prompt, return_tensors="pt", **self._tokenizer_kwargs)
+        streamer = TextIteratorStreamer(self.tokenizer, skip_special_tokens=True)
+        gen_kwargs = dict(**inputs, streamer=streamer, max_new_tokens=300)
+        thread = threading.Thread(target=self.model.generate, kwargs=gen_kwargs)
+        thread.start()
+        for token in streamer:
+            yield token
+        thread.join()
 
 class RAGPipeline:
-    def __init__(self, retriever_type="chroma", llm_backend="anthropic",
-                 llm_model="claude-sonnet-4-6", store_dir=VECTOR_STORE_DIR, k=5):
+    def __init__(self, retriever_type="chroma", llm_backend="huggingface",
+                 llm_model="google/flan-t5-base", store_dir=VECTOR_STORE_DIR, k=5,
+                 max_excerpt_chars=300):
         self.k = k
+        self.max_excerpt_chars = max_excerpt_chars
         if retriever_type == "chroma":
             self.retriever = ChromaRetriever(store_dir)
         else:
@@ -191,7 +220,7 @@ class RAGPipeline:
                 sources=[],
                 model_used=self.generator.model_name,
             )
-        prompt = build_prompt(question, chunks)
+        prompt = build_prompt(question, chunks, max_excerpt_chars=self.max_excerpt_chars)
         answer = self.generator.generate(prompt)
         return RAGResponse(question=question, answer=answer, sources=chunks,
                           model_used=self.generator.model_name)
@@ -202,7 +231,7 @@ class RAGPipeline:
         if not chunks:
             yield "I could not find relevant complaint data.", chunks
             return
-        prompt = build_prompt(question, chunks)
+        prompt = build_prompt(question, chunks, max_excerpt_chars=self.max_excerpt_chars)
         if self.generator.backend == "anthropic":
             with self.generator.client.messages.stream(
                 model=self.generator.model_name,
@@ -213,5 +242,5 @@ class RAGPipeline:
                 for text in stream.text_stream:
                     yield text, chunks
         else:
-            answer = self.generator.generate(prompt)
-            yield answer, chunks
+            for token in self.generator.stream_generate(prompt):
+                yield token, chunks

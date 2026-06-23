@@ -16,8 +16,8 @@ def get_pipeline():
     if _pipeline is None:
         _pipeline = RAGPipeline(
             retriever_type="chroma",
-            llm_backend="anthropic",
-            llm_model="claude-sonnet-4-6",
+            llm_backend="huggingface",
+            llm_model="google/flan-t5-base",
             k=5,
         )
     return _pipeline
@@ -45,26 +45,26 @@ def handle_query(question, product_filter, history):
     pipeline = get_pipeline()
     accumulated = ""
     sources_md = "_Retrieving sources..._"
-    history = history + [(question, "")]
+    history = history + [
+        {"role": "user", "content": question},
+        {"role": "assistant", "content": ""},
+    ]
     try:
         for token, sources in pipeline.stream_query(question, product_filter=product):
             accumulated += token
-            history[-1] = (question, accumulated)
+            history[-1]["content"] = accumulated
             sources_md = format_sources(sources)
             yield history, sources_md
     except Exception as e:
         logger.error(f"Query error: {e}", exc_info=True)
-        history[-1] = (question, f"An error occurred: {str(e)}")
+        history[-1]["content"] = f"An error occurred: {str(e)}"
         yield history, "_Error retrieving sources._"
 
 def clear_conversation():
     return [], "_Sources will appear here after your first question._"
 
 def build_ui():
-    with gr.Blocks(
-        title="CrediTrust Complaint Intelligence",
-        theme=gr.themes.Soft(primary_hue="blue", secondary_hue="indigo"),
-    ) as demo:
+    with gr.Blocks(title="CrediTrust Complaint Intelligence") as demo:
         gr.Markdown("""
         # CrediTrust Complaint Intelligence
         ### RAG-powered customer complaint analysis for internal teams
@@ -77,7 +77,6 @@ def build_ui():
                 chatbot = gr.Chatbot(
                     label="Complaint Analysis Chat",
                     height=500,
-                    bubble_full_width=False,
                 )
                 with gr.Row():
                     question_input = gr.Textbox(
@@ -130,7 +129,7 @@ def build_ui():
 
         gr.Markdown("""
         ---
-        *Powered by sentence-transformers/all-MiniLM-L6-v2 + ChromaDB + Claude claude-sonnet-4-6*
+        *Powered by sentence-transformers/all-MiniLM-L6-v2 + ChromaDB + google/flan-t5-base*
         """)
 
     return demo
@@ -142,4 +141,5 @@ if __name__ == "__main__":
         server_port=int(os.environ.get("PORT", 7860)),
         share=False,
         show_error=True,
+        theme=gr.themes.Soft(primary_hue="blue", secondary_hue="indigo"),
     )
